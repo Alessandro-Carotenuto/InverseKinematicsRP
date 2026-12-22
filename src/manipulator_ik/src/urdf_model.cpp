@@ -50,8 +50,7 @@ URDFModel::~URDFModel()
 URDFModel URDFModel::FromFile(
     const std::string& path,
     const std::string& base_link,
-    const std::string& tool_link,
-    IKTaskMode task_mode)
+    const std::string& tool_link)
 {
     // urdfdom opens the file and converts its XML into a ModelInterface object.
     // ModelInterface contains the complete link and joint tree of the robot.
@@ -172,6 +171,12 @@ URDFModel URDFModel::FromFile(
         }
 
         JointChain.push_back(Joint);
+    }
+
+    IKTaskMode task_mode = IKTaskMode::ONLY_POSITION;
+    if (NextQIndex >= 6)
+    {
+        task_mode = IKTaskMode::FULL_POSE;
     }
 
     return URDFModel(JointChain, task_mode);

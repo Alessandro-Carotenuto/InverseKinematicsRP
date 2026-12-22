@@ -1,11 +1,9 @@
 #include "manipulator_ik/inverse_kinematics.hpp"
-#include "manipulator_ik/dh_model.hpp"
-#include "manipulator_ik/forward_kinematics.hpp"
 
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
+#include <vector>
 
 namespace
 {
@@ -163,7 +161,12 @@ Eigen::VectorXd NaiveSeedGeneratorForIK(
 
             for (int direction_index = 0; direction_index < 2; ++direction_index)
             {
-                const double direction = direction_index == 0 ? -1.0 : 1.0;
+                double direction = 1.0;
+                if (direction_index == 0)
+                {
+                    direction = -1.0;
+                }
+
                 Eigen::VectorXd Candidate = Current_Guess;
                 Candidate(i) += direction * Step_Size(i);
 
@@ -227,30 +230,6 @@ Eigen::VectorXd NaiveSeedGeneratorForIK(
     return NaiveSeedGeneratorForIK(Target_Pose, Model, tol, max_sweeps);
 }
 
-//Helper Function
-void ApplyJointConfiguration(std::vector<DHMatrix>& DHList, const Eigen::VectorXd& q)
-{
-
-    //Set up the DHList to q_guess to compute FK
-
-    for (std::size_t i = 0; i < DHList.size(); ++i)
-    {
-        switch (DHList[i].getJointType())
-        {
-            case JointType::Revolute:
-            {
-                DHList[i].setTheta(q(static_cast<Eigen::Index>(i)));
-                break;
-            }
-            case JointType::Prismatic:
-            {
-                DHList[i].setD(q(static_cast<Eigen::Index>(i)));
-                break;
-            }
-        }
-    }
-}
-
 namespace
 {
     struct IKAttempt
@@ -271,14 +250,11 @@ namespace
         for (int iteration = 0; iteration < max_it; ++iteration)
         {
             const Eigen::Matrix4d Current_FK = Model.ForwardKinematics(Current_Guess);
-            const Eigen::Vector3d Position_Error =
-                Target_Pose.block<3, 1>(0, 3) - Current_FK.block<3, 1>(0, 3);
-            const Eigen::Vector3d Orientation_Error = RotationVectorError(
-                Target_Pose.block<3, 3>(0, 0), Current_FK.block<3, 3>(0, 0));
+            const Eigen::Vector3d Position_Error = Target_Pose.block<3, 1>(0, 3) - Current_FK.block<3, 1>(0, 3);
+            const Eigen::Vector3d Orientation_Error = RotationVectorError(Target_Pose.block<3, 3>(0, 0), Current_FK.block<3, 3>(0, 0));
 
             if (Position_Error.norm() < tol &&
-                (task_mode == IKTaskMode::ONLY_POSITION ||
-                 Orientation_Error.norm() < OrientationTolerance))
+                (task_mode == IKTaskMode::ONLY_POSITION || Orientation_Error.norm() < OrientationTolerance))
             {
                 break;
             }
@@ -322,6 +298,93 @@ namespace
             TaskConverged(Target_Pose, Final_FK, task_mode, tol),
             TaskErrorMagnitude(Target_Pose, Final_FK, task_mode)};
     }
+
+    bool TryIKSeed(
+        const Eigen::Matrix4d& Target_Pose,
+        const KinematicModel& Model,
+        const Eigen::VectorXd& alternate_seed,
+        const double tol,
+        const int max_it,
+        IKAttempt& best_attempt)
+    {
+        const IKAttempt attempt = RunIKFromSeed(Target_Pose, Model, alternate_seed, tol, max_it);
+        if (attempt.converged || attempt.task_error < best_attempt.task_error)
+        {
+            best_attempt = attempt;
+        }
+        return attempt.converged;
+    }
+
+    void RefineSeed(
+        const Eigen::Matrix4d& Target_Pose,
+        const KinematicModel& Model,
+        const Eigen::VectorXd& initial_seed,
+        const double tol,
+        const int max_it,
+        IKAttempt& best_attempt)
+    {
+        // Choose a valid starting value on each side of the initial seed for every joint.
+        const int joint_count = Model.getDOF();
+        Eigen::VectorXd lower_seed = initial_seed;
+        Eigen::VectorXd upper_seed = initial_seed;
+        const double unlimited_prismatic_step = std::max(0.01, best_attempt.task_error / 4.0);
+        for (int joint = 0; joint < joint_count; ++joint)
+        {
+            const bool limited = Model.isJointLimited(joint);
+            double step = unlimited_prismatic_step;
+            if (limited)
+            {
+                step = (Model.getJointMax(joint) - Model.getJointMin(joint)) / 4.0;
+            }
+            else if (Model.isJointRevolute(joint))
+            {
+                step = Pi / 4.0;
+            }
+
+            lower_seed(joint) -= step;
+            upper_seed(joint) += step;
+            if (limited)
+            {
+                lower_seed(joint) = std::max(lower_seed(joint), Model.getJointMin(joint));
+                upper_seed(joint) = std::min(upper_seed(joint), Model.getJointMax(joint));
+            }
+        }
+
+        // First change one joint at a time to keep the other values from the initial seed.
+        for (int joint = 0; joint < joint_count; ++joint)
+        {
+            for (const double joint_value : {lower_seed(joint), upper_seed(joint)})
+            {
+                if (joint_value == initial_seed(joint))
+                {
+                    continue;
+                }
+
+                Eigen::VectorXd alternate_seed = initial_seed;
+                alternate_seed(joint) = joint_value;
+                if (TryIKSeed(Target_Pose, Model, alternate_seed, tol, max_it, best_attempt))
+                {
+                    return;
+                }
+            }
+        }
+
+        // Then try coordinated changes, with all offsets in one direction or alternating by joint.
+        Eigen::VectorXd alternating_lower_seed = lower_seed;
+        Eigen::VectorXd alternating_upper_seed = upper_seed;
+        for (int joint = 1; joint < joint_count; joint += 2)
+        {
+            alternating_lower_seed(joint) = upper_seed(joint);
+            alternating_upper_seed(joint) = lower_seed(joint);
+        }
+        for (const auto& alternate_seed : {lower_seed, upper_seed, alternating_lower_seed, alternating_upper_seed})
+        {
+            if (TryIKSeed(Target_Pose, Model, alternate_seed, tol, max_it, best_attempt))
+            {
+                return;
+            }
+        }
+    }
 }
 
 Eigen::VectorXd Inverse_Kinematic(
@@ -332,98 +395,14 @@ Eigen::VectorXd Inverse_Kinematic(
     const int max_it)
 {
     const IKTaskMode task_mode = Model.getIKTaskMode();
-    const Eigen::VectorXd seed = NaiveSeedGeneratorForIK(Target_Pose, Model, tol);
-    IKAttempt best_attempt = RunIKFromSeed(Target_Pose, Model, seed, tol, max_it);
-    if (best_attempt.converged || task_mode == IKTaskMode::ONLY_POSITION)
+    const Eigen::VectorXd initial_seed = NaiveSeedGeneratorForIK(Target_Pose, Model, tol);
+    IKAttempt best_attempt = RunIKFromSeed(Target_Pose, Model, initial_seed, tol, max_it);
+
+    if (!best_attempt.converged && task_mode != IKTaskMode::ONLY_POSITION)
     {
-        Converged = best_attempt.converged;
-        return best_attempt.configuration;
-    }
-
-    std::vector<int> revolute_joints;
-    for (int i = 0; i < Model.getDOF(); ++i)
-    {
-        if (Model.isJointRevolute(i))
-        {
-            revolute_joints.push_back(i);
-        }
-    }
-
-    if (revolute_joints.size() >= 3)
-    {
-        const int wrist_first = revolute_joints[revolute_joints.size() - 3];
-        const int wrist_middle = revolute_joints[revolute_joints.size() - 2];
-        const int wrist_last = revolute_joints[revolute_joints.size() - 1];
-
-        const auto joint_center = [&Model](const int joint)
-        {
-            if (!Model.isJointLimited(joint))
-            {
-                return 0.0;
-            }
-            return (Model.getJointMin(joint) + Model.getJointMax(joint)) / 2.0;
-        };
-        const auto quarter_range = [&Model](const int joint)
-        {
-            if (!Model.isJointLimited(joint))
-            {
-                return Pi / 4.0;
-            }
-            return (Model.getJointMax(joint) - Model.getJointMin(joint)) / 4.0;
-        };
-
-        for (int combination = 0; combination < 4; ++combination)
-        {
-            const double middle_sign = combination < 2 ? 1.0 : -1.0;
-            const double last_sign = combination % 2 == 0 ? 1.0 : -1.0;
-            Eigen::VectorXd alternate_seed = seed;
-            alternate_seed(wrist_first) = joint_center(wrist_first);
-            alternate_seed(wrist_middle) =
-                joint_center(wrist_middle) + middle_sign * quarter_range(wrist_middle);
-            alternate_seed(wrist_last) =
-                joint_center(wrist_last) + last_sign * quarter_range(wrist_last);
-
-            IKAttempt attempt = RunIKFromSeed(
-                Target_Pose, Model, alternate_seed, tol, max_it);
-            if (attempt.converged)
-            {
-                Converged = true;
-                return attempt.configuration;
-            }
-            if (attempt.task_error < best_attempt.task_error)
-            {
-                best_attempt = attempt;
-            }
-        }
+        RefineSeed(Target_Pose, Model, initial_seed, tol, max_it, best_attempt);
     }
 
     Converged = best_attempt.converged;
     return best_attempt.configuration;
-}
-
-Eigen::VectorXd Inverse_Kinematic(
-    const Eigen::Vector3d& Target_Position,
-    const KinematicModel& Model,
-    bool& Converged,
-    const double tol,
-    const int max_it)
-{
-    Eigen::Matrix4d Target_Pose = Eigen::Matrix4d::Identity();
-    Target_Pose.block<3, 1>(0, 3) = Target_Position;
-    return Inverse_Kinematic(Target_Pose, Model, Converged, tol, max_it);
-}
-
-Eigen::VectorXd Inverse_Kinematic(
-    Eigen::Vector3d& Actual_Position,
-    std::vector<DHMatrix>& DHList,
-    bool& Converged,
-    const double tol,
-    const int max_it)
-{
-    // Preserve the old DHList API by adapting it to the generic model interface.
-    DHModel Model(DHList);
-    Eigen::VectorXd Result = Inverse_Kinematic(Actual_Position, Model, Converged, tol, max_it);
-
-    ApplyJointConfiguration(DHList, Result);
-    return Result;
 }

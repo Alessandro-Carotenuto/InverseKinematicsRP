@@ -39,8 +39,7 @@ class URDFModel : public KinematicModel
         static URDFModel FromFile(
             const std::string& path,
             const std::string& base_link,
-            const std::string& tool_link,
-            IKTaskMode task_mode = IKTaskMode::ONLY_POSITION);
+            const std::string& tool_link);
 
         ~URDFModel() override;
 

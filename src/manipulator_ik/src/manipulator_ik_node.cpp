@@ -16,7 +16,6 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <iterator>
 #include <future>
 #include <memory>
 #include <string>
@@ -35,8 +34,7 @@ private:
 
     rclcpp::AsyncParametersClient::SharedPtr robot_state_publisher_client_;
 
-    void update_target_position(
-        std::shared_ptr<std_srvs::srv::Trigger::Response> response)
+    void update_target_position(std::shared_ptr<std_srvs::srv::Trigger::Response> response)
     {
         YAML::Node root = YAML::LoadFile(target_position_file_path_);
         YAML::Node position = root["position"];
@@ -47,11 +45,13 @@ private:
         Eigen::Matrix4d TargetPose = Eigen::Matrix4d::Identity();
         TargetPose.block<3, 1>(0, 3) = Eigen::Vector3d{x, y, z};
 
+        //THIS TO CHECK IF THE FULL POS
         if (model_->getIKTaskMode() == IKTaskMode::FULL_POSE)
         {
             YAML::Node orientation = root["orientation"];
-            if (!orientation || !orientation.IsMap() ||
-                !orientation["roll"] || !orientation["pitch"] || !orientation["yaw"])
+
+            //CHECK IF NOT PRESENT
+            if (!orientation || !orientation.IsMap() || !orientation["roll"] || !orientation["pitch"] || !orientation["yaw"])
             {
                 throw std::invalid_argument(
                     "FULL_POSE model requires orientation.roll, orientation.pitch and orientation.yaw");
@@ -60,12 +60,17 @@ private:
             const double roll = orientation["roll"].as<double>();
             const double pitch = orientation["pitch"].as<double>();
             const double yaw = orientation["yaw"].as<double>();
-            TargetPose.block<3, 3>(0, 0) =
+
+            //Apply RPY on XYZ Fixed Axis so we get the classic YPR order on moltiplications
+
+            TargetPose.block<3, 3>(0, 0) = 
                 (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
                  Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
                  Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
         }
 
+        
+        //RUN THE INVERSE KINEMATICS
         bool ik_success_flag = false;
         joint_configuration = Inverse_Kinematic(TargetPose, *model_, ik_success_flag);
 
@@ -100,8 +105,7 @@ private:
         }
     }
 
-    void on_robot_description_set(
-        std::shared_future<std::vector<rcl_interfaces::msg::SetParametersResult>> result_future)
+    void on_robot_description_set(std::shared_future<std::vector<rcl_interfaces::msg::SetParametersResult>> result_future)
     {
         try
         {
@@ -132,10 +136,13 @@ private:
             return;
         }
 
+        //SET the parameter (full description) and then set a callbck, on_robot_description_set
+
         robot_state_publisher_client_->set_parameters(
             {rclcpp::Parameter("robot_description", urdf_xml)},
             std::bind(
-                &ManipulatorIKNode::on_robot_description_set, this,
+                &ManipulatorIKNode::on_robot_description_set, 
+                this,
                 std::placeholders::_1));
     }
 
@@ -144,6 +151,7 @@ private:
         model_file_path_.clear();
         model_file_extension_.clear();
 
+        //Iterates the whole directory to find a match
         for (const auto& file : std::filesystem::directory_iterator(robots_directory_))
         {
             if (file.path().stem().string() == model_file)
@@ -154,11 +162,16 @@ private:
             }
         }
 
+
+        //NO Match
         if (model_file_path_.empty())
         {
             RCLCPP_ERROR(get_logger(), "Modello '%s' non trovato in %s", model_file.c_str(), robots_directory_.c_str());
             return false;
         }
+
+
+        // IF YAML
 
         if (model_file_extension_ == ".yaml")
         {
@@ -166,6 +179,9 @@ private:
             RCLCPP_INFO(get_logger(), "Caricato modello DH '%s'; robot_description lasciato invariato", model_file.c_str());
             return true;
         }
+
+
+        // IF URDF
 
         if (model_file_extension_ == ".urdf")
         {
@@ -176,25 +192,14 @@ private:
                 return false;
             }
 
-            const std::string urdf_xml{
-                std::istreambuf_iterator<char>{urdf_file}, std::istreambuf_iterator<char>{}};
-            IKTaskMode task_mode = IKTaskMode::ONLY_POSITION;
-            const std::string urdf_suffix = "-URDF";
-            if (model_file.size() >= urdf_suffix.size() &&
-                model_file.compare(model_file.size() - urdf_suffix.size(), urdf_suffix.size(), urdf_suffix) == 0)
+            std::string urdf_xml;
+            char character{};
+            while (urdf_file.get(character))
             {
-                const std::string dh_model_name =
-                    model_file.substr(0, model_file.size() - urdf_suffix.size()) + "-DH";
-                const std::filesystem::path dh_model_path =
-                    robots_directory_ / (dh_model_name + ".yaml");
-                if (std::filesystem::exists(dh_model_path))
-                {
-                    task_mode = DHModel::FromYAML(dh_model_path.string()).getIKTaskMode();
-                }
+                urdf_xml += character;
             }
 
-            model_ = std::make_unique<URDFModel>(
-                URDFModel::FromFile(model_file_path_, "base_link", "tool0", task_mode));
+            model_ = std::make_unique<URDFModel>(URDFModel::FromFile(model_file_path_, "base_link", "tool0"));
             update_robot_description(urdf_xml);
             return true;
         }
@@ -228,6 +233,7 @@ public:
             std::bind(
                 &ManipulatorIKNode::on_model_name_change, this,
                 std::placeholders::_1));
+
         update_eepos_service_ = this->create_service<std_srvs::srv::Trigger>(
             "EE_pos_update",
             std::bind(
@@ -236,9 +242,9 @@ public:
         RCLCPP_INFO(get_logger(), "Manipulator IK node started");
     }
 
-    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr update_eepos_service_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr                  update_eepos_service_;
     rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr model_name_callback_handle_;
-    rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_state_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr          joint_state_pub_;
 };
 
 int main(int argc, char* argv[])

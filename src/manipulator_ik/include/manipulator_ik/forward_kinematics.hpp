@@ -57,5 +57,3 @@ class DHMatrix
 };
 
 Eigen::Matrix4d ForwardKinematics(const std::vector<DHMatrix>& DHList);
-
-Eigen::MatrixXd Jacobian_Linear(std::vector<DHMatrix> DHList, const double eps = 1e-6);
